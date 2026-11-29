@@ -21,7 +21,7 @@ Two-week sprints, one shipped outcome per sprint. Stories are GitHub issues trac
 
 The form on the home page posts to the Worker, which uses [Resend](https://resend.com) to send email and hold the subscriber list. Sign-up is double opt-in:
 
-1. `POST /api/subscribe` checks the address and emails a confirmation link. Nothing is stored yet.
+1. `POST /api/subscribe` checks the address and emails a confirmation link. Nothing is stored yet. An address that is already subscribed gets a short "you're already subscribed" email instead.
 2. `GET /api/confirm` checks the link, adds the contact in Resend and sends the welcome email.
 
 The link carries the address, an expiry day and a signature, so there is no database. Wording of both emails is in `src/emails.js`.
@@ -49,4 +49,4 @@ npm test
 
 ### Abuse limits
 
-A hidden field catches simple bots, posts from other sites are refused, and Resend sends at most one confirmation per address per day. There is no per-visitor rate limit yet; add a Cloudflare rate limiting rule on `/api/subscribe` before promoting the site widely.
+A hidden field catches simple bots, posts from other sites are refused, and Resend sends at most one email per address per hour. There is no per-visitor rate limit yet; add a Cloudflare rate limiting rule on `/api/subscribe` before promoting the site widely.

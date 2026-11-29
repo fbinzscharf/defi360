@@ -54,3 +54,24 @@ export function welcomeEmail(siteUrl) {
       `The DeFi360 Desk\n`,
   };
 }
+
+export function alreadySubscribedEmail(siteUrl) {
+  const sample = `${siteUrl}/issues/0.html`;
+  return {
+    subject: "You're already subscribed to The 360 Brief",
+    html: page(
+      `<p><strong>DEFI360</strong></p>` +
+      `<p>Someone, hopefully you, just signed up with this address, and it is already on the list. There is nothing more to do.</p>` +
+      `<p>The 360 Brief arrives every Friday. If it hasn't been reaching you, look in your spam or Promotions folder and add this address to your contacts.</p>` +
+      `<p><a href="${sample}">Read the sample issue</a></p>` +
+      `<p ${MUTED}>If you didn't sign up just now, you can ignore this email.</p>` +
+      `<p ${MUTED}>The DeFi360 Desk</p>`
+    ),
+    text:
+      `Someone, hopefully you, just signed up with this address, and it is already on the list. There is nothing more to do.\n\n` +
+      `The 360 Brief arrives every Friday. If it hasn't been reaching you, look in your spam or Promotions folder and add this address to your contacts.\n\n` +
+      `Read the sample issue:\n${sample}\n\n` +
+      `If you didn't sign up just now, you can ignore this email.\n\n` +
+      `The DeFi360 Desk\n`,
+  };
+}

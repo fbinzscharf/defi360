@@ -10,11 +10,12 @@
 // link: the link itself carries the address, an expiry day and a signature
 // made with SIGNING_SECRET, so no database is needed.
 
-import { confirmationEmail, welcomeEmail } from "./emails.js";
+import { confirmationEmail, welcomeEmail, alreadySubscribedEmail } from "./emails.js";
 
 const RESEND_API = "https://api.resend.com";
 const LINK_VALID_DAYS = 3;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 
 export default {
   async fetch(request, env) {
@@ -72,25 +73,50 @@ async function subscribe(request, env, url) {
   const email = normalizeEmail(fields.email);
   if (!email) return reply(false, 400, "Please enter a valid email address.");
 
-  const expiryDay = Math.floor(Date.now() / DAY_MS) + LINK_VALID_DAYS;
-  const token = await signToken(email, expiryDay, env.SIGNING_SECRET);
-  const link = `${siteUrl(env, url)}/api/confirm?token=${encodeURIComponent(token)}`;
-  const message = confirmationEmail(link);
+  // Someone who is already subscribed gets a short note saying so, instead
+  // of a second confirmation link. The page shows the same message either
+  // way, so the form never reveals whether an address is on the list.
+  let kind, message;
+  if (await isSubscribed(env, email)) {
+    kind = "already";
+    message = alreadySubscribedEmail(siteUrl(env, url));
+  } else {
+    kind = "confirm";
+    const expiryDay = Math.floor(Date.now() / DAY_MS) + LINK_VALID_DAYS;
+    const token = await signToken(email, expiryDay, env.SIGNING_SECRET);
+    message = confirmationEmail(`${siteUrl(env, url)}/api/confirm?token=${encodeURIComponent(token)}`);
+  }
 
-  // The key makes Resend send at most one confirmation per address per day,
-  // however many times the form is submitted with it.
-  const key = `confirm/${await shortHash(email)}/${expiryDay}`;
+  // The key makes Resend send at most one email per address per hour,
+  // however many times the form is submitted with it. That stops the form
+  // from being used to flood someone's inbox.
+  const hour = Math.floor(Date.now() / HOUR_MS);
+  const key = `${kind}/${await shortHash(email)}/${hour}`;
   const sent = await resend(env, "POST", "/emails", outgoing(env, email, message), key);
 
   if (!sent.ok) {
-    console.error(`subscribe: Resend refused the confirmation email (${sent.status}) ${sent.detail}`);
-    return reply(false, 502, "We could not send the confirmation email. Please try again in a minute.");
+    console.error(`subscribe: Resend refused the ${kind} email (${sent.status}) ${sent.detail}`);
+    return reply(false, 502, "We could not send you an email. Please try again in a minute.");
   }
 
   return reply(true, 200, CHECK_INBOX);
 }
 
-const CHECK_INBOX = "Check your inbox and click the link to confirm.";
+const CHECK_INBOX = "Check your inbox. If you're new, click the link in our email to confirm.";
+
+// True if the address is a contact that has not unsubscribed. When
+// RESEND_SEGMENT_ID is set, the contact must also be in that segment: the
+// Resend account may hold contacts from other projects.
+async function isSubscribed(env, email) {
+  const path = `/contacts/${encodeURIComponent(email)}`;
+  const contact = await resend(env, "GET", path);
+  if (!contact.ok || !contact.data || contact.data.unsubscribed !== false) return false;
+  if (!env.RESEND_SEGMENT_ID) return true;
+
+  const segments = await resend(env, "GET", `${path}/segments`);
+  const list = segments.ok && segments.data && segments.data.data;
+  return Array.isArray(list) && list.some((segment) => segment.id === env.RESEND_SEGMENT_ID);
+}
 
 // ---------------------------------------------------------------------------
 // GET /api/confirm?token=...
@@ -157,7 +183,15 @@ async function resend(env, method, path, body, idempotencyKey) {
       headers,
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (response.ok) return { ok: true, status: response.status, detail: "" };
+    if (response.ok) {
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (error) {
+        // Some calls answer with an empty body; that is fine.
+      }
+      return { ok: true, status: response.status, detail: "", data };
+    }
     const detail = (await response.text()).slice(0, 300);
     return { ok: false, status: response.status, detail };
   } catch (error) {

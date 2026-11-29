@@ -24,6 +24,23 @@ function setup(respond = () => new Response("{}", { status: 200 })) {
   return { calls, env };
 }
 
+// Only the calls that send an email.
+const sends = (calls) => calls.filter((c) => c.method === "POST" && c.url === "https://api.resend.com/emails");
+
+// A stand-in for Resend that knows one existing contact.
+function withContact(contact, segments = []) {
+  return (call) => {
+    if (call.method === "GET" && call.url.endsWith("/contacts/ada%40example.com")) {
+      return new Response(JSON.stringify({ object: "contact", email: "ada@example.com", ...contact }), { status: 200 });
+    }
+    if (call.method === "GET" && call.url.endsWith("/contacts/ada%40example.com/segments")) {
+      return new Response(JSON.stringify({ object: "list", has_more: false, data: segments.map((id) => ({ id })) }), { status: 200 });
+    }
+    if (call.method === "GET") return new Response('{"message":"not found"}', { status: 404 });
+    return new Response("{}", { status: 200 });
+  };
+}
+
 function post(body, headers = {}) {
   return new Request("https://defi360.news/api/subscribe", {
     method: "POST",
@@ -48,27 +65,69 @@ test("tokens round-trip, and reject tampering, wrong secret and expiry", async (
   assert.equal(await readToken(token, "s1", Date.now() + 5 * DAY_MS), null);
 });
 
-test("subscribe sends one confirmation email and stores no contact", async () => {
-  const { calls, env } = setup();
+test("a new address gets one confirmation email and nothing is stored", async () => {
+  const { calls, env } = setup(withContact({}, []));
   const response = await worker.fetch(post({ email: "Ada@Example.com" }), env);
   assert.equal(response.status, 200);
   assert.equal((await response.json()).ok, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "https://api.resend.com/emails");
-  assert.deepEqual(calls[0].body.to, ["ada@example.com"]);
-  assert.equal(calls[0].headers.Authorization, "Bearer re_test");
-  assert.match(calls[0].headers["Idempotency-Key"], /^confirm\//);
-  const link = calls[0].body.text.match(/https:\/\/defi360\.news\/api\/confirm\?token=\S+/)[0];
+  assert.ok(calls.every((c) => c.method === "GET" || c.url.endsWith("/emails")), "no contact is created");
+  const sent = sends(calls);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].body.to, ["ada@example.com"]);
+  assert.equal(sent[0].headers.Authorization, "Bearer re_test");
+  assert.match(sent[0].headers["Idempotency-Key"], /^confirm\//);
+  const link = sent[0].body.text.match(/https:\/\/defi360\.news\/api\/confirm\?token=\S+/)[0];
   const token = decodeURIComponent(new URL(link).searchParams.get("token"));
   assert.equal(await readToken(token, "test-secret"), "ada@example.com");
 });
 
-test("two sign-ups for one address on one day are identical requests", async () => {
+test("two sign-ups for one address within the hour are identical requests", async () => {
   const { calls, env } = setup();
   await worker.fetch(post({ email: "ada@example.com" }), env);
   await worker.fetch(post({ email: "ada@example.com" }), env);
-  assert.equal(calls[0].headers["Idempotency-Key"], calls[1].headers["Idempotency-Key"]);
-  assert.deepEqual(calls[0].body, calls[1].body);
+  const [first, second] = sends(calls);
+  assert.equal(first.headers["Idempotency-Key"], second.headers["Idempotency-Key"]);
+  assert.match(first.headers["Idempotency-Key"], /^confirm\/[\w-]+\/\d+$/);
+  assert.deepEqual(first.body, second.body);
+});
+
+test("an existing subscriber gets an 'already subscribed' email, not a link", async () => {
+  const { calls, env } = setup(withContact({ unsubscribed: false }));
+  const response = await worker.fetch(post({ email: "ada@example.com" }), env);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).ok, true);
+  const sent = sends(calls);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body.subject, /already subscribed/);
+  assert.doesNotMatch(sent[0].body.text, /api\/confirm/);
+  assert.match(sent[0].headers["Idempotency-Key"], /^already\//);
+});
+
+test("someone who unsubscribed gets a new confirmation link", async () => {
+  const { calls, env } = setup(withContact({ unsubscribed: true }));
+  await worker.fetch(post({ email: "ada@example.com" }), env);
+  assert.match(sends(calls)[0].body.text, /api\/confirm\?token=/);
+});
+
+test("with a segment set, only members of it count as subscribed", async () => {
+  const outside = setup(withContact({ unsubscribed: false }, ["seg_other"]));
+  outside.env.RESEND_SEGMENT_ID = "seg_1";
+  await worker.fetch(post({ email: "ada@example.com" }), outside.env);
+  assert.match(sends(outside.calls)[0].body.text, /api\/confirm\?token=/);
+
+  const inside = setup(withContact({ unsubscribed: false }, ["seg_other", "seg_1"]));
+  inside.env.RESEND_SEGMENT_ID = "seg_1";
+  await worker.fetch(post({ email: "ada@example.com" }), inside.env);
+  assert.match(sends(inside.calls)[0].body.subject, /already subscribed/);
+});
+
+test("if the subscriber lookup fails, a confirmation is sent anyway", async () => {
+  const { calls, env } = setup((call) =>
+    call.method === "GET" ? new Response("boom", { status: 500 }) : new Response("{}", { status: 200 })
+  );
+  const response = await worker.fetch(post({ email: "ada@example.com" }), env);
+  assert.equal(response.status, 200);
+  assert.match(sends(calls)[0].body.text, /api\/confirm\?token=/);
 });
 
 test("subscribe rejects bad addresses and other sites, and ignores bots", async () => {
@@ -93,7 +152,9 @@ test("a plain form post is answered with a redirect", async () => {
 });
 
 test("subscribe reports a failure when Resend refuses the email", async () => {
-  const { env } = setup(() => new Response('{"message":"nope"}', { status: 422 }));
+  const { env } = setup((call) =>
+    call.method === "GET" ? new Response("{}", { status: 404 }) : new Response('{"message":"nope"}', { status: 422 })
+  );
   assert.equal((await worker.fetch(post({ email: "ada@example.com" }), env)).status, 502);
 });
 
